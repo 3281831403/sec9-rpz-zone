@@ -24,7 +24,9 @@ MAX_RECORDS = 32
 
 STAGES = ["zone", "trigger", "action", "index", "match", "verdict"]
 
-KINDS = ("client-ip", "response-ip", "qname")
+# Query-name triggers take precedence over address triggers; within the
+# address dimensions client IP comes before response IP.
+KINDS = ("qname", "client-ip", "response-ip")
 
 TRIGGER_SUFFIX = ((".rpz-client-ip", "client-ip"), (".rpz-ip", "response-ip"))
 
@@ -59,15 +61,30 @@ def parameters():
 
 
 def normalize_name(text):
-    """Lower case owner or query name with exactly one optional root dot."""
+    """Lower case owner or query name with at most one optional root dot.
+
+    Every label is non-empty and at most 63 bytes wide; leading/trailing
+    hyphens are not allowed.  A single trailing "." is the optional root
+    marker and is removed; a second trailing dot survives as an empty final
+    label and is rejected.
+    """
     if not isinstance(text, str) or not text:
         raise ValueError(ERROR)
-    name = text
-    name = name.rstrip(".")
+    name = text.lower()
+    if name.endswith("."):
+        # Remove exactly one root marker.  Anything else (e.g. "example..")
+        # leaves an empty label which the loop below rejects.
+        name = name[:-1]
     if not name:
         raise ValueError(ERROR)
     for label in name.split("."):
-        if not label or len(label) >= 63:
+        if not label:
+            raise ValueError(ERROR)
+        try:
+            label_width = len(label.encode("ascii"))
+        except UnicodeEncodeError:
+            raise ValueError(ERROR) from None
+        if label_width > 63:
             raise ValueError(ERROR)
         if label[0] == "-" or label[-1] == "-":
             raise ValueError(ERROR)
@@ -75,16 +92,18 @@ def normalize_name(text):
 
 
 def _octets(text):
-    """Four decimal octets without leading zeros."""
+    """Four decimal octets in 0..255, without leading zeros."""
+    if not isinstance(text, str):
+        raise ValueError(ERROR)
     parts = text.split(".")
     if len(parts) != 4:
         raise ValueError(ERROR)
     for part in parts:
-        if not part.isdigit() or len(part) > 3:
+        if not part or any(ch < "0" or ch > "9" for ch in part):
             raise ValueError(ERROR)
         if len(part) > 1 and part[0] == "0":
             raise ValueError(ERROR)
-        if int(part) > 999:
+        if int(part) > 255:
             raise ValueError(ERROR)
     return tuple(int(part) for part in parts)
 
@@ -99,7 +118,10 @@ def classify_owner(owner):
     """Split an owner into kind, value and wildcard flag."""
     name = normalize_name(owner)
     wildcard = False
-    if "*" in name:
+    # Only the leading "*." sequence is a wildcard marker.  A '*' anywhere
+    # else (including a star at the front not followed by a dot) is an
+    # ordinary label character and stays part of the literal value.
+    if name.startswith("*."):
         wildcard = True
         name = name[2:]
         if not name:
@@ -113,6 +135,8 @@ def classify_owner(owner):
     if not name:
         raise ValueError(ERROR)
     if kind != "qname":
+        # The owner stores the reversed quad; validate the quad in both
+        # orientations by reversing the stored segments before checking.
         _octets(".".join(reversed(name.split("."))))
     return {
         "kind": kind,
@@ -126,18 +150,18 @@ def parse_action(rdata):
     """Action name plus the redirect target for one record target."""
     if not isinstance(rdata, str) or not rdata:
         raise ValueError(ERROR)
-    text = rdata
+    text = rdata.lower()
     if text in NAMED_ACTIONS:
         return NAMED_ACTIONS[text], None
     return "redirect", ".".join(str(part) for part in _octets(text))
 
 
 def _ttl_of(record):
-    """Time to live window for one record."""
+    """Time to live window for one record: 0..MAX_TTL inclusive."""
     ttl = record.get("ttl", 3600)
     if not isinstance(ttl, int) or isinstance(ttl, bool):
         raise ValueError(ERROR)
-    if ttl > MAX_TTL:
+    if ttl < 0 or ttl > MAX_TTL:
         raise ValueError(ERROR)
     return ttl
 
@@ -160,7 +184,12 @@ def parse_record(record):
 
 
 def build_index(specs):
-    """Group specs per trigger kind, longest value first, exact before wildcard."""
+    """Group specs per trigger kind, longest value first, exact before wildcard.
+
+    Two specs sharing the same normalized trigger identity (kind, wildcard
+    flag and value) are a duplicate owner and are refused: the verdict must
+    never depend on record ordering.
+    """
     if not isinstance(specs, (list, tuple)) or not specs:
         raise ValueError(ERROR)
     if len(specs) > MAX_RECORDS:
@@ -169,11 +198,16 @@ def build_index(specs):
     seen = set()
     for spec in specs:
         key = (spec["kind"], spec["wildcard"], spec["value"])
+        if key in seen:
+            raise ValueError(ERROR)
         seen.add(key)
         buckets[spec["kind"]].append(spec)
     for kind in KINDS:
         buckets[kind].sort(
-            key=lambda item: (-item["labels"], item["value"])
+            # Longer trigger value first; at equal length a literal owner
+            # (wildcard=False) outranks a wildcard; value is the final
+            # deterministic tie-break.
+            key=lambda item: (-item["labels"], item["wildcard"], item["value"])
         )
     return {"buckets": buckets, "size": len(specs)}
 
@@ -193,7 +227,12 @@ def _needles(query):
 
 
 def match_query(index, query):
-    """Highest priority rule for one question, or None."""
+    """Highest priority rule for one question, or None.
+
+    Dimensions are consulted in KINDS order (query name first, then client
+    address, then response address); within a dimension the index order
+    already encodes longest-value-first and exact-before-wildcard.
+    """
     name, table = _needles(query)
     for kind in KINDS:
         needle = table[kind]
@@ -202,6 +241,8 @@ def match_query(index, query):
         for item in index["buckets"][kind]:
             value = item["value"]
             if item["wildcard"]:
+                # A wildcard suffix only matches names below the marker's
+                # domain; the bare value itself is never a match.
                 if needle.endswith("." + value):
                     return item
             elif needle == value or needle.endswith("." + value):
